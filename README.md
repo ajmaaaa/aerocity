@@ -3,7 +3,7 @@
   <h1>AeroCity</h1>
   <p>Find the shortest route across a coastal city, then take the drive.</p>
   <p><a href="#run-aerocity">Run AeroCity</a> &nbsp; / &nbsp; <a href="#your-first-trip">Your first trip</a> &nbsp; / &nbsp; <a href="#controls">Controls</a> &nbsp; / &nbsp; <a href="#how-the-route-works">How the route works</a></p>
-  <img src="docs/screenshot.png" width="100%" alt="Four islands connected by bridges, with the airport, city center and harbor on the main island" />
+  <img src="docs/aerocity-archipelago.png" width="100%" alt="Four islands connected by bridges, with the airport, city center and harbor on the main island" />
 </div>
 
 AeroCity generates an isometric city with its own coastline, street grid and neighboring islands. Pick a start and destination on the map. Watch A* search from both ends, then follow the car as it queues at traffic lights, takes one-way streets and crosses bridges.
