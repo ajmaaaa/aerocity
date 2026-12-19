@@ -1,556 +1,508 @@
-import pygame
-import math
 import random
-from config import SCREEN_W, SCREEN_H, RIBBON_H, FPS, SEARCH_ANIM_SPEED, DRIVE_ANIM_SPEED, get_system_theme, start_theme_check_thread
-from src.renderer.camera import Camera
-from src.renderer.static_renderer import StaticRenderer
-from src.renderer.dynamic_renderer import DynamicRenderer
+import pygame
+from config import SCREEN_W, SCREEN_H, FPS
+from src.algorithm.pathfinder import route_graph, run_astar_anim
+from src.core.city_gen import MapGen
+from src.core.daylight import Daylight
+from src.core.weather import Weather
+from src.core.geometry import find_closest_road_point
+from src.core.graph import Node, distance
+from src.core.living_world import LivingWorld
 from src.mapgen.building_renderer import BuildingRenderer
 from src.mapgen.else_renderer import ElseRenderer
-from src.ui.ribbon import Ribbon, ZoomControls
-from src.ui.hud import draw_badge, draw_tooltip, get_font
+from src.renderer.camera import Camera
+from src.renderer.dynamic_renderer import DynamicRenderer
+from src.renderer.static_renderer import StaticRenderer
+from src.ui.hud import draw_badge, draw_tooltip
+from src.ui.marks import GREEN, RED, city_mark
 from src.ui.loading import show_loading_screen
-from src.core.city_gen import MapGen
-from src.algorithm.pathfinder import run_astar_anim
-from src.core.geometry import get_smooth_path_coord, find_closest_road_point, split_curve_at_point
-from src.core.graph import Node
+from src.ui.ribbon import Ribbon, ZoomControls, MiniMap
+from src.ui.title_screen import TitleScreen
+
+
+SHORTCUTS = {
+    pygame.K_0:'atmo:auto', pygame.K_1:'atmo:day', pygame.K_2:'atmo:sunset', pygame.K_3:'atmo:night',
+    pygame.K_4:'weather:auto', pygame.K_5:'weather:spring', pygame.K_6:'weather:summer',
+    pygame.K_7:'weather:rain', pygame.K_8:'weather:winter',
+    pygame.K_f:'festival', pygame.K_j:'tower', pygame.K_u:'island', pygame.K_v:'airport',
+    pygame.K_s:'school', pygame.K_y:'park', pygame.K_k:'theme',
+    pygame.K_t:'station', pygame.K_p:'port', pygame.K_d:'skyline', pygame.K_i:'mosque', pygame.K_w:'whale',
+    pygame.K_m:'map', pygame.K_n:'gen', pygame.K_c:'center', pygame.K_g:'graph', pygame.K_l:'living',
+    pygame.K_a:'start', pygame.K_b:'end', pygame.K_r:'reset', pygame.K_SPACE:'play', pygame.K_RETURN:'play',
+    pygame.K_h:'hide', pygame.K_LEFT:'prev', pygame.K_RIGHT:'next', pygame.K_MINUS:'out', pygame.K_EQUALS:'in',
+}
+
+
+# Target model, vertical framing and offset from the ground anchor in lot widths.
+LANDMARKS = {
+    'mosque':('Masjid',.86,.17), 'festival':('AlunAlun',.91,.18),
+    'tower':('MenaraJam',1.22,.29), 'airport':('Bandara',.6,.04),
+    'school':('Sekolah',.66,.06), 'park':('Taman',.6,.03),
+    'skyline':('PencakarLangit',1.5,.28),
+}
+
 
 class App:
-    def __init__(self):
-        pygame.init()
-        self.screen = pygame.display.set_mode((SCREEN_W, SCREEN_H), pygame.RESIZABLE)
-        pygame.display.set_caption('Map Pathfinding — Bidirectional A* Visualizer')
-        show_loading_screen(self.screen)
-        self.clock  = pygame.time.Clock()
+    def __init__(self, seed=None, start_in_title=True):
+        pygame.display.init()
+        pygame.font.init()
+        pygame.display.set_icon(city_mark(64))
+        width,height = pygame.display.get_desktop_sizes()[0]
+        size = min(SCREEN_W,max(540,width-52)),min(SCREEN_H,max(400,height-90))
+        self.screen = pygame.display.set_mode(size,pygame.RESIZABLE)
+        pygame.display.set_caption('AeroCity  /  Pencarian rute A*')
+        self.running = True
+        self.daylight = Daylight()
+        self.weather = Weather()
+        self.cam = Camera(*size)
+        self.title_screen = TitleScreen(*size)
+        self.title_screen.active = start_in_title
+        self.ribbon = Ribbon(*size)
+        self.minimap = MiniMap(*size)
+        self.mouse_pos = (-1,-1)
+        self.hover_time = 0.0
+        self.drag_origin = None
+        self.dragging = False
+        self.minimap_drag = False
+        self._sync_viewport(*size)
+        self._do_generate(seed)
 
-        W, H = self.screen.get_size()
-        self.ribbon_h = RIBBON_H
-        self.cam = Camera(W, H-self.ribbon_h)
-        
-        self.static_ren = StaticRenderer(self.screen, self.cam)
-        self.dynamic_ren = DynamicRenderer(self.screen, self.cam)
-        self.building_ren = BuildingRenderer(self.screen, self.cam)
-        self.else_ren = ElseRenderer(self.screen, self.cam)
-        
-        self.ribbon = Ribbon(W)
-        self.zoom_c = ZoomControls(W, H)
-        self.current_theme = get_system_theme()
-        self.theme_timer = 0.0
-
-        self.city        = None; self.mode = None
-        self.start_node  = None; self.end_node = None
-        self.start_edge  = None; self.end_edge = None
-        self.is_playing  = False; self.anim_progress = 0.0; self.total_anim_steps = 0.0
-        self.search_edges_anim = []; self.final_path_anim = []
-        self.active_nodes = None; self.active_edges = None; self.active_edge_curves = None
-        self._pending_dist = 0.0  # jarak rute disimpan sementara
-        self._pending_ms   = 0.0  # waktu cari disimpan sementara
-        self._total_visited = 0   # total node dikunjungi A*
-        self._path_nodes   = []   # daftar node pada jalur final
-
-        self.auto_cam    = 'free' 
-        self.dragging    = False; self.drag_last = (0,0)
-        self.mouse_pos   = (-1000, -1000); self.hovered_building = None
-
-        self.first_gen   = True
-        self.load_or_generate()
-
-    def center_camera_on_island(self, init=False):
-        pulau_entity = None
-        if self.city and 'entities' in self.city:
-            for e in self.city['entities']:
-                if e.__class__.__name__ == "Pulau":
-                    pulau_entity = e
-                    break
-        if pulau_entity:
-            self.cam.cam_x = pulau_entity.x
-            self.cam.cam_y = getattr(pulau_entity, 'render_y', pulau_entity.y)
+    def _sync_viewport(self, W, H):
+        self.cam.sw,self.cam.sh = W,H
+        self._zoom_plate = None
+        self.title_screen.layout(W,H)
+        self.ribbon.layout(W,H)
+        self.minimap.layout(W,H)
+        self.zoom_controls = ZoomControls(W,H)
+        if not hasattr(self,'static_ren'):
+            self.static_ren = StaticRenderer(self.screen,self.cam)
+            self.dynamic_ren = DynamicRenderer(self.screen,self.cam)
+            self.building_ren = BuildingRenderer(self.screen,self.cam)
+            self.else_ren = ElseRenderer(self.screen,self.cam)
         else:
-            self.cam.cam_x = 2400
-            self.cam.cam_y = 2800
-        if init:
-            self.cam.zoom = 0.8
+            for renderer in (self.static_ren,self.dynamic_ren,self.building_ren,self.else_ren):
+                renderer.screen = self.screen
+        if hasattr(self,'city') and self.title_screen.active:
+            self._title_view()
 
-    def load_or_generate(self):
-        self._do_generate()
+    def _title_view(self):
+        x,y = self.city['harbor']
+        z = min(self.cam.sw/3130,self.cam.sh/1890)
+        self.cam.focus(x-607,y-216,z,instant=True)
 
-    def _do_generate(self):
-        self.city = show_loading_screen(self.screen, lambda: MapGen().compile_graph())
+    def center_camera_on_island(self):
+        a,b,c,d = self.city['bounds']
+        z = min((self.cam.sw-56)/(c-a+280),(self.cam.sh-125)/(d-b+220))
+        self.cam.focus((a+c)/2,(b+d)/2+8/z,z,instant=True)
+        self.auto_cam = 'free'
+
+    def _do_generate(self, seed=None):
+        self._zoom_plate = None
+        show_loading_screen(self.screen,self.ribbon.palette(self.daylight))
+        self.city = MapGen(seed).compile_graph()
+        self.island_index = 0
+        self.living_world = LivingWorld(self.city)
         self._reset_path()
-        self.ribbon.set_disabled(False)
-        self.center_camera_on_island(init=self.first_gen)
-        self.first_gen = False
+        if self.title_screen.active:
+            self._title_view()
+        else:
+            self.center_camera_on_island()
 
     def _clear_search_results(self):
-        self.is_playing = False; self.anim_progress = 0.0; self.total_anim_steps = 0.0
-        self.search_edges_anim = []; self.final_path_anim = []
-        self.active_nodes = None; self.active_edges = None; self.active_edge_curves = None
-        self._pending_dist = 0.0; self._pending_ms = 0.0
-        self._total_visited = 0; self._path_nodes = []
-
-        if self.city:
-            for n in self.city['nodes']: n.eval_step = float('inf'); n.disc_step = float('inf')
-
-        rb = self.ribbon
-        rb.btns['play'].icon_name = 'play'; rb.btns['play'].label = 'Mulai'; rb.btns['play'].active = False
-        rb.set_stat('Jarak Rute','—'); rb.set_stat('Waktu Cari','—')
-        rb.set_stat('Dikunjungi','0'); rb.set_stat('Node Jalur','0'); rb.set_stat('Edge Jalur','0')
-        rb.slider.disabled = True; rb.slider.val = 0; rb.slider.max_val = 100
-        rb.btn_prev.disabled = True; rb.btn_next.disabled = True
+        self.is_playing = False
+        self.auto_cam = 'free'
+        self.living_world.traffic.remove_player()
+        self.search_edges_anim = []
+        self.final_path_anim = []
+        self.dynamic_ren.overlay = None
+        self.anim_progress = self.total_anim_steps = 0.0
+        self.active_nodes = self.city['nodes']
+        self.ribbon.slider.val = self.ribbon.slider.max_val = 0.0
 
     def _reset_path(self):
-        self.start_node = None; self.end_node = None; self.mode = None
-        self.start_edge = None; self.end_edge = None
-        self.auto_cam = 'free'
+        self.start_node = self.end_node = None
+        self.start_edge = self.end_edge = None
+        self.mode = None
         self._clear_search_results()
 
-    def _sync_stats(self):
-        if not self.city: return
-
-        # --- Dikunjungi: node yang dievaluasi A* selama fase pencarian ---
-        v_count = sum(1 for n in self.city['nodes'] if n.eval_step <= self.anim_progress)
-        self.ribbon.set_stat('Dikunjungi', str(v_count))
-
-        # --- Node & Edge Jalur: ikuti posisi mobil di jalur final ---
-        # Hitung berapa node path yang sudah dilalui mobil
-        # Setiap elemen final_path_anim dari node A ke B mewakili 1 edge
-        # Node yang sudah dilewati = jumlah edge selesai + 1 (node awal)
-        if self.final_path_anim and self.anim_progress >= self.final_path_anim[0]['start']:
-            # Hitung edge jalur yang sudah SELESAI dilewati (pe['end'] <= progress)
-            # Khusus: abaikan turn-curve (from == to) karena bukan edge graph asli
-            real_edges_done = sum(
-                1 for pe in self.final_path_anim
-                if pe['from'] is not pe['to'] and self.anim_progress >= pe['end']
-            )
-            # Edge yang sedang dilalui saat ini
-            real_edges_in_progress = sum(
-                1 for pe in self.final_path_anim
-                if pe['from'] is not pe['to']
-                and pe['start'] <= self.anim_progress < pe['end']
-            )
-            node_count = real_edges_done + 1 if (real_edges_done + real_edges_in_progress) > 0 else 1
-            self.ribbon.set_stat('Edge Jalur', str(real_edges_done))
-            self.ribbon.set_stat('Node Jalur', str(node_count))
-        else:
-            self.ribbon.set_stat('Edge Jalur', '0')
-            self.ribbon.set_stat('Node Jalur', '0')
-
-        # --- Jarak Rute & Waktu Cari: tampil setelah animasi selesai ---
-        if self.anim_progress >= self.total_anim_steps and self.total_anim_steps > 0:
-            km = self._pending_dist / 100
-            self.ribbon.set_stat('Jarak Rute', f'{km:.1f} km')
-            self.ribbon.set_stat('Waktu Cari', f'{self._pending_ms:.2f} ms')
-            self.ribbon.set_stat('Dikunjungi', str(self._total_visited))
-
     def _run_astar(self):
-        if not self.start_node or not self.end_node: return
-        
-        # Simpan state graph asli
-        original_nodes = list(self.city['nodes'])
-        original_edges = list(self.city['edges'])
-        
-        modified_nodes_edges = {}
-        def backup_node_edges(node):
-            if node not in modified_nodes_edges:
-                modified_nodes_edges[node] = list(node.edges)
-                
-        temp_nodes_to_add = []
-        temp_edges_to_add = []
-        edges_to_remove = []
-        
-        temp_edge_curves = dict(self.city.get('edge_curves', {}))
-        
-        # 1. Jika start_node adalah node baru
-        if self.start_node not in original_nodes:
-            temp_nodes_to_add.append(self.start_node)
-            u, v = self.start_edge
-            backup_node_edges(u)
-            backup_node_edges(v)
-            edges_to_remove.append((u, v))
-            e1 = (u, self.start_node)
-            e2 = (self.start_node, v)
-            temp_edges_to_add.extend([e1, e2])
-            
-            orig_curve = temp_edge_curves.get(id(self.start_edge))
-            if not orig_curve:
-                orig_curve = [(u.x, u.y), (v.x, v.y)]
-            else:
-                if math.hypot(orig_curve[0][0] - v.x, orig_curve[0][1] - v.y) < 1.0:
-                    orig_curve = list(reversed(orig_curve))
-            c1, c2 = split_curve_at_point(orig_curve, (self.start_node.x, self.start_node.y))
-            temp_edge_curves[id(e1)] = c1
-            temp_edge_curves[id(e2)] = c2
-            
-        # 2. Jika end_node adalah node baru
-        if self.end_node not in original_nodes:
-            if self.end_node not in temp_nodes_to_add:
-                temp_nodes_to_add.append(self.end_node)
-            u, v = self.end_edge
-            backup_node_edges(u)
-            backup_node_edges(v)
-            edges_to_remove.append((u, v))
-            e1 = (u, self.end_node)
-            e2 = (self.end_node, v)
-            temp_edges_to_add.extend([e1, e2])
-            
-            orig_curve = temp_edge_curves.get(id(self.end_edge))
-            if not orig_curve:
-                orig_curve = [(u.x, u.y), (v.x, v.y)]
-            else:
-                if math.hypot(orig_curve[0][0] - v.x, orig_curve[0][1] - v.y) < 1.0:
-                    orig_curve = list(reversed(orig_curve))
-            c1, c2 = split_curve_at_point(orig_curve, (self.end_node.x, self.end_node.y))
-            temp_edge_curves[id(e1)] = c1
-            temp_edge_curves[id(e2)] = c2
-            
-        # Kasus khusus jika start_node dan end_node berada di edge yang sama
-        if (self.start_node not in original_nodes and 
-            self.end_node not in original_nodes and 
-            self.start_edge == self.end_edge):
-            u, v = self.start_edge
-            dist_start = math.hypot(self.start_node.x - u.x, self.start_node.y - u.y)
-            dist_end = math.hypot(self.end_node.x - u.x, self.end_node.y - u.y)
-            
-            temp_edges_to_add.clear()
-            
-            if dist_start < dist_end:
-                e1 = (u, self.start_node)
-                e2 = (self.start_node, self.end_node)
-                e3 = (self.end_node, v)
-            else:
-                e1 = (u, self.end_node)
-                e2 = (self.end_node, self.start_node)
-                e3 = (self.start_node, v)
-                
-            temp_edges_to_add.extend([e1, e2, e3])
-                
-            orig_curve = temp_edge_curves.get(id(self.start_edge))
-            if not orig_curve:
-                orig_curve = [(u.x, u.y), (v.x, v.y)]
-            else:
-                if math.hypot(orig_curve[0][0] - v.x, orig_curve[0][1] - v.y) < 1.0:
-                    orig_curve = list(reversed(orig_curve))
-            if dist_start < dist_end:
-                c1, c_rem = split_curve_at_point(orig_curve, (self.start_node.x, self.start_node.y))
-                c2, c3 = split_curve_at_point(c_rem, (self.end_node.x, self.end_node.y))
-            else:
-                c1, c_rem = split_curve_at_point(orig_curve, (self.end_node.x, self.end_node.y))
-                c2, c3 = split_curve_at_point(c_rem, (self.start_node.x, self.start_node.y))
-            temp_edge_curves[id(e1)] = c1
-            temp_edge_curves[id(e2)] = c2
-            temp_edge_curves[id(e3)] = c3
-                
-        # Terapkan perubahan ke graph
-        self.city['nodes'].extend(temp_nodes_to_add)
-        for e in temp_edges_to_add:
-            self.city['edges'].append(e)
-            e[0].edges.append(e)
-            e[1].edges.append(e)
-            
-        for u, v in edges_to_remove:
-            to_remove_global = [ge for ge in self.city['edges'] if (ge[0] is u and ge[1] is v) or (ge[0] is v and ge[1] is u)]
-            for ge in to_remove_global:
-                if ge in self.city['edges']:
-                    self.city['edges'].remove(ge)
-            
-            u_to_remove = [le for le in u.edges if (le[0] is u and le[1] is v) or (le[0] is v and le[1] is u)]
-            for le in u_to_remove:
-                if le in u.edges:
-                    u.edges.remove(le)
-                    
-            v_to_remove = [le for le in v.edges if (le[0] is u and le[1] is v) or (le[0] is v and le[1] is u)]
-            for le in v_to_remove:
-                if le in v.edges:
-                    v.edges.remove(le)
-                    
-        self.active_nodes = list(self.city['nodes'])
-        self.active_edges = list(self.city['edges'])
-        self.active_edge_curves = dict(temp_edge_curves)
-        
-        try:
-            se, pe, dist, ms, steps = run_astar_anim(
-                self.start_node,
-                self.end_node,
-                self.city['nodes'],
-                temp_edge_curves
-            )
-        finally:
-            # Kembalikan graph asli
-            self.city['nodes'] = original_nodes
-            self.city['edges'] = original_edges
-            for node, orig_edges in modified_nodes_edges.items():
-                node.edges = orig_edges
-                
-        self.search_edges_anim = se; self.final_path_anim = pe; self.total_anim_steps = steps
-        # Simpan sementara — akan ditampilkan setelah animasi selesai
-        self._pending_dist = dist
-        self._pending_ms   = ms
-        self._total_visited = sum(1 for n in self.city['nodes'] if n.eval_step < float('inf'))
-        # Reset stat ke — hingga animasi selesai
-        self.ribbon.set_stat('Jarak Rute', '—'); self.ribbon.set_stat('Waktu Cari', '—')
-        self.ribbon.set_stat('Dikunjungi', '0'); self.ribbon.set_stat('Node Jalur', '0'); self.ribbon.set_stat('Edge Jalur', '0')
-        self.ribbon.slider.max_val = steps; self.ribbon.slider.disabled = False
-        self.ribbon.btn_prev.disabled = False; self.ribbon.btn_next.disabled = False
-        self.anim_progress = 0.0; self.is_playing = True; self.auto_cam = 'follow'
-        self._update_play_ui()
+        if self.start_node is None or self.end_node is None:
+            return
+        world = getattr(self,'living_world',None)
+        lanes = world.traffic.lanes if world else None
+        with route_graph(self.city,self.start_node,self.end_node,self.start_edge,self.end_edge) as graph:
+            self.active_nodes,_,curves = graph
+            result = run_astar_anim(self.start_node,self.end_node,self.active_nodes,curves,lanes=lanes)
+        self.search_edges_anim,self.final_path_anim,self.distance,self.search_ms,self.total_anim_steps = result
+        self.ribbon.slider.max_val = self.total_anim_steps
+        self.anim_progress = 0.0
+        self.mode = None
 
-    def _update_play_ui(self):
-        b = self.ribbon.btns['play']
-        b.icon_name = 'pause' if self.is_playing else 'play'
-        b.label = 'Pause' if self.is_playing else 'Lanjut'
-        b.active = self.is_playing
+    @property
+    def play_text(self):
+        if self.is_playing:
+            return 'Jeda'
+        if self.anim_progress > 0:
+            return 'Ulangi' if self.anim_progress >= self.total_anim_steps else 'Lanjut'
+        return 'Mulai'
+
+    def _select_point(self,point):
+        pos = self.cam.screen_to_world(*point)
+        p,edge = find_closest_road_point(*pos,self.city['edges'],self.city['edge_curves'])
+        if p is None or edge is None or distance(p,pos) > max(120,32/self.cam.zoom):
+            return
+        other = self.end_node if self.mode == 'start' else self.start_node
+        if other is not None and distance(other.point,p) < 18:
+            return
+        self._clear_search_results()
+        node = next((n for n in edge if distance(n.point,p)<.01),None)
+        if node is None:
+            node = Node(*p)
+        else:
+            edge = None
+        if self.mode == 'start':
+            self.start_node,self.start_edge = node,edge
+            self.mode = 'end' if self.end_node is None else None
+        else:
+            self.end_node,self.end_edge = node,edge
+            self.mode = 'start' if self.start_node is None else None
 
     def _toggle_play(self):
-        if not self.start_node or not self.end_node: self._handle_action('acak')
-        if self.is_playing: self.is_playing = False
+        if self.is_playing:
+            self.is_playing = False
+            return
+        if self.start_node is None or self.end_node is None:
+            self.mode = 'start' if self.start_node is None else 'end'
+            return
+        self.mode = None
+        if not self.final_path_anim:
+            self._run_astar()
+            if not self.final_path_anim:
+                return
+        if self.anim_progress >= self.total_anim_steps:
+            self.anim_progress = 0.0
+        if self.anim_progress == 0:
+            self.center_camera_on_island()
+            self.auto_cam = 'route'
+        self.is_playing = True
+
+    def _seek(self, value):
+        if not self.final_path_anim:
+            return
+        self.is_playing = False
+        self.living_world.traffic.remove_player()
+        self.anim_progress = max(0,min(self.total_anim_steps,value))
+        self.ribbon.slider.val = self.anim_progress
+        if self.final_path_anim[0]['start'] <= self.anim_progress < self.total_anim_steps:
+            self.living_world.traffic.enter_route(self.final_path_anim,self.anim_progress)
+
+    def _step_anim(self, direction):
+        if self.final_path_anim:
+            delta = .112 if self.anim_progress < self.final_path_anim[0]['start'] else .38
+            self._seek(self.anim_progress+direction*delta)
+
+    def _update_world(self,dt):
+        world = self.living_world
+        traffic = world.traffic
+        play = self.is_playing and not self.title_screen.active
+        drive = False
+        if play:
+            depart = self.final_path_anim[0]['start']
+            if self.anim_progress < depart:
+                self.anim_progress = min(depart,self.anim_progress+dt)
+            if self.anim_progress >= depart:
+                drive = True
+                if traffic.player is None:
+                    traffic.enter_route(self.final_path_anim,self.anim_progress)
+        world.update(dt,drive)
+        car = traffic.player
+        if drive and car:
+            self.anim_progress = car.progress
+            if car.step == len(self.final_path_anim)-1 and car.s >= self.final_path_anim[-1]['s1']-.0001:
+                self.anim_progress = self.total_anim_steps
+                self.is_playing = False
+                self.auto_cam = 'free'
+                traffic.remove_player()
+        if self.auto_cam == 'route' and car:
+            (x,y),axis = car.pose
+            z = min(.76,self.cam.sw/1430)
+            self.cam.focus(x+axis[0]*85,y+axis[1]*38-62,z,instant=self.cam.zoom!=z)
+        elif self.auto_cam == 'whale':
+            whale = world.coast.whale
+            z = min(self.cam.MAX,self.cam.sw/568,(self.cam.sh-120)/308)
+            lift = max(0,whale['z']-20)*.62
+            self.cam.focus(whale['x'],whale['y']-63-lift,z,instant=self.cam.zoom!=z)
+        self.ribbon.slider.val = self.anim_progress
+        self.daylight.advance(dt)
+        self.weather.advance(dt)
+        self.cam.advance(dt,follow=self.auto_cam=='whale' or (self.auto_cam=='route' and car is not None))
+
+    def _place(self,key):
+        self.auto_cam = 'free'
+        if key == 'port':
+            x,y = self.city['harbor']
+            self.cam.focus(x+401,y+79,min(self.cam.sw/2120,self.cam.sh/1270),instant=True)
+        elif key == 'station':
+            x,y,_ = self.city['rail_stops'][1]
+            self.cam.focus(x,y-60,min(self.cam.sw/1000,self.cam.sh/595),instant=True)
+        elif key == 'whale':
+            self.auto_cam = 'whale'
+        elif key == 'island':
+            self.island_index = self.island_index%len(self.city['bridges'])+1
+            xs,ys = zip(*self.city['islands'][self.island_index].sand)
+            z = min((self.cam.sw-48)/(max(xs)-min(xs)),(self.cam.sh-154)/(max(ys)-min(ys)))
+            self.cam.focus((max(xs)+min(xs))/2,(max(ys)+min(ys))/2,z,instant=True)
         else:
-            if self.total_anim_steps == 0: self._run_astar()
-            elif self.anim_progress < self.total_anim_steps: self.is_playing = True; self.auto_cam = 'follow'
-        self._update_play_ui()
+            target, height, shift = LANDMARKS[key]
+            b = next(b for b in self.city['buildings'] if b['type']==target)
+            width = b['width']
+            z = min(self.cam.sw*.68,(self.cam.sh-150)/height)/width
+            if key=='skyline':
+                z = self.cam.sw/2170
+            self.cam.focus(b['x'],b['y']-width*shift,z,instant=True)
 
-    def _step_anim(self, dir_val):
-        self.is_playing = False; self._update_play_ui()
-        target = round(self.anim_progress) + dir_val
-        self.anim_progress = max(0.0, min(self.total_anim_steps, float(target)))
-        self.ribbon.slider.val = self.anim_progress; self._sync_stats()
+    def _zoom(self,factor,pivot=None):
+        self.auto_cam = 'free'
+        self.cam.magnify(factor,pivot)
 
-    def run(self):
-        running = True
-        while running:
-            dt_ms = self.clock.tick(FPS); W, H = self.screen.get_size()
-            if W <= 0 or H <= 0: pygame.event.pump(); continue
-            
-            # Poll system theme once every second
-            self.theme_timer += dt_ms
-            if self.theme_timer >= 1000.0:
-                self.theme_timer = 0.0
-                start_theme_check_thread()
-                self.current_theme = get_system_theme()
-                
-            self.cam.sw = W; self.cam.sh = H-self.ribbon_h
-            
-            # Sync sizes to renderers
-            self.static_ren.W = W; self.static_ren.H = H-self.ribbon_h
-            self.dynamic_ren.W = W; self.dynamic_ren.H = H-self.ribbon_h
-            self.building_ren.W = W; self.building_ren.H = H-self.ribbon_h
-            
-            self.ribbon.W = W; self.zoom_c = ZoomControls(W, H)
-            mx, my = pygame.mouse.get_pos(); self.mouse_pos = (mx, my)
-
-            for ev in pygame.event.get():
-                if ev.type == pygame.QUIT: running = False
-                elif ev.type == pygame.VIDEORESIZE:
-                    is_fs = self.screen.get_flags() & pygame.FULLSCREEN
-                    if not is_fs:
-                        self.screen = pygame.display.set_mode(ev.size, pygame.RESIZABLE)
-                    W, H = ev.size
-                    self.cam.sw = W
-                    self.cam.sh = H - self.ribbon_h
-                    self.static_ren.W = W
-                    self.static_ren.H = H - self.ribbon_h
-                    self.dynamic_ren.W = W
-                    self.dynamic_ren.H = H - self.ribbon_h
-                    self.building_ren.W = W
-                    self.building_ren.H = H - self.ribbon_h
-                    self.ribbon.W = W
-                    self.zoom_c = ZoomControls(W, H)
-                elif ev.type == pygame.KEYDOWN:
-                    if ev.key == pygame.K_e:
-                        self._handle_action('edit')
-                    elif ev.key == pygame.K_F11:
-                        self._toggle_fullscreen()
-                elif ev.type == pygame.MOUSEWHEEL:
-                    if my > self.ribbon_h:
-                        zoom_factor = 1.0 + (ev.y * 0.05); self.cam.do_zoom(zoom_factor); self.auto_cam = 'free' 
-                elif ev.type == pygame.MULTIGESTURE:
-                    if my > self.ribbon_h:
-                        zoom_factor = 1.0 + (ev.dists * 2.5); self.cam.do_zoom(zoom_factor); self.auto_cam = 'free'
-                elif ev.type == pygame.MOUSEBUTTONDOWN:
-                    if ev.button == 1:
-                        toggle_r = self.ribbon.get_toggle_rect()
-                        if toggle_r.collidepoint(mx, my):
-                            self.ribbon.visible = not self.ribbon.visible
-                            self.ribbon_h = RIBBON_H if self.ribbon.visible else 0
-                            self.cam.ribbon_h = self.ribbon_h
-                            self.cam.sh = H - self.ribbon_h
-                            self.static_ren.H = H - self.ribbon_h
-                            self.dynamic_ren.H = H - self.ribbon_h
-                            self.building_ren.H = H - self.ribbon_h
-                        elif my <= self.ribbon_h:
-                            if self.ribbon.slider.handle_mouse(mx, my, 'down'): self.is_playing = False; self._update_play_ui()
-                            else:
-                                action = self.ribbon.check_click(mx, my)
-                                if action: self._handle_action(action)
-                        else:
-                             zc = self.zoom_c.click(mx, my)
-                             if zc == 'in': self.cam.do_zoom(1.3); self.auto_cam = 'free'
-                             elif zc == 'out': self.cam.do_zoom(0.77); self.auto_cam = 'free'
-                             elif self.mode and self.city:
-                                 wx, wy = self.cam.screen_to_world(mx, my)
-                                 best_pt, best_edge = find_closest_road_point(wx, wy, self.city['edges'], self.city.get('edge_curves', {}))
-                                 if best_pt:
-                                     u, v = best_edge
-                                     dist_u = math.hypot(best_pt[0] - u.x, best_pt[1] - u.y)
-                                     dist_v = math.hypot(best_pt[0] - v.x, best_pt[1] - v.y)
-                                     if dist_u < 1e-3:
-                                         n = u
-                                         edge = None
-                                     elif dist_v < 1e-3:
-                                         n = v
-                                         edge = None
-                                     else:
-                                         n = Node(best_pt[0], best_pt[1])
-                                         edge = best_edge
-                                     self._clear_search_results()
-                                     if self.mode == 'start':
-                                         self.start_node = n
-                                         self.start_edge = edge
-                                     else:
-                                         self.end_node = n
-                                         self.end_edge = edge
-                                 self.mode = None
-                             else: self.dragging = True; self.drag_last = (mx, my); self.auto_cam = 'free' 
-                elif ev.type == pygame.MOUSEBUTTONUP:
-                    if ev.button == 1:
-                        self.dragging = False
-                        if self.ribbon.slider.dragging:
-                            self.ribbon.slider.handle_mouse(mx, my, 'up'); self.anim_progress = self.ribbon.slider.val; self._sync_stats()
-                elif ev.type == pygame.MOUSEMOTION:
-                    if self.ribbon.slider.dragging:
-                         self.ribbon.slider.handle_mouse(mx, my, 'move'); self.anim_progress = self.ribbon.slider.val; self._sync_stats()
-                    elif self.dragging and my > self.ribbon_h:
-                        dx = mx - self.drag_last[0]; dy = my - self.drag_last[1]; self.cam.pan(dx, dy); self.drag_last = (mx, my)
-
-            if self.is_playing:
-                old_prog = self.anim_progress
-                # Gunakan SEARCH_ANIM_SPEED jika masih mencari rute, DRIVE_ANIM_SPEED jika mobil berjalan
-                is_searching = True
-                if self.final_path_anim:
-                    car_start = self.final_path_anim[0]['start']
-                    if self.anim_progress >= car_start:
-                        is_searching = False
-                
-                speed = SEARCH_ANIM_SPEED if is_searching else DRIVE_ANIM_SPEED
-                self.anim_progress += dt_ms * speed
-                if self.final_path_anim:
-                    car_start = self.final_path_anim[0]['start']
-                    if old_prog < car_start and self.anim_progress >= car_start: self.auto_cam = 'follow'
-
-                if self.anim_progress >= self.total_anim_steps:
-                    self.anim_progress = self.total_anim_steps; self.is_playing = False
-                    self.ribbon.btns['play'].label = 'Selesai'; self.ribbon.btns['play'].icon_name = 'play'
-                    self._update_play_ui(); self.auto_cam = 'overview' 
-                self.ribbon.slider.val = self.anim_progress; self._sync_stats()
-                
-            if self.auto_cam == 'follow' and self.final_path_anim:
-                car_start_time = self.final_path_anim[0]['start']
-                if self.anim_progress >= car_start_time:
-                    cx, cy = get_smooth_path_coord(self.final_path_anim, self.anim_progress)
-                    if cx is not None:
-                        target_zoom = 0.95 
-                        self.cam.zoom += (target_zoom - self.cam.zoom) * 0.08
-                        self.cam.cam_x += (cx - self.cam.cam_x) * 0.25
-                        self.cam.cam_y += (cy - self.cam.cam_y) * 0.25
-            elif self.auto_cam == 'overview' and self.start_node and self.end_node:
-                dx = abs(self.end_node.x - self.start_node.x) + 1600; dy = abs(self.end_node.y - self.start_node.y) + 1200
-                target_zoom = min(1.0, self.cam.sw / max(1, dx), self.cam.sh / max(1, dy))
-                target_zoom = max(self.cam.MIN, min(self.cam.MAX, target_zoom))
-                cx = (self.start_node.x + self.end_node.x) / 2; cy = (self.start_node.y + self.end_node.y) / 2
-                self.cam.zoom += (target_zoom - self.cam.zoom) * 0.15 
-                self.cam.cam_x += (cx - self.cam.cam_x) * 0.15; self.cam.cam_y += (cy - self.cam.cam_y) * 0.15
-                if abs(self.cam.zoom - target_zoom) < 0.01 and math.hypot(cx - self.cam.cam_x, cy - self.cam.cam_y) < 20: self.auto_cam = 'free'
-
-            self.hovered_building = None
-            if not self.dragging and my > self.ribbon_h and self.city:
-                wx, wy = self.cam.screen_to_world(mx, my)
-                for b in reversed(self.city['buildings']):
-                    if b['type'].lower().startswith('kavling'):
-                        continue
-                    dist_sq = (b['x'] - wx)**2 + (b['y'] - wy)**2
-                    if dist_sq < (90 * b['scale'])**2: self.hovered_building = b; break
-
-            self.ribbon.update(mx, my)
-            self.static_ren.draw_bg()
-            
-            if self.city:
-                self.static_ren.draw_map(self.city)
-                
-
-
-                if self.static_ren.show_graph:
-                    nodes_to_draw = self.active_nodes if self.active_nodes is not None else self.city['nodes']
-                    edges_to_draw = self.active_edges if self.active_edges is not None else self.city['edges']
-                    curves_to_draw = self.active_edge_curves if self.active_edge_curves is not None else self.city.get('edge_curves', {})
-                    self.static_ren.draw_graph(nodes_to_draw, edges_to_draw, curves_to_draw)
-                
-                if self.total_anim_steps > 0 or len(self.search_edges_anim) > 0:
-                    self.dynamic_ren.draw_anim_layer_ground(self.city['nodes'], self.search_edges_anim, self.final_path_anim, self.anim_progress, self.city.get('edge_curves', {}))
-                
-                car_x, car_y, car_angle = None, None, None
-                if self.final_path_anim and self.anim_progress > 0:
-                    car_x, car_y, car_angle = self.dynamic_ren.get_car_transform(self.final_path_anim, self.anim_progress)
-                
-                # PASS 1: Render semua kavling (alas tanah) terlebih dahulu
-                for b in self.city['buildings']:
-                    if b['type'].lower().startswith('kavling'):
-                        self.building_ren.draw_building(b)
-                
-                # PASS 2: Render mobil dan semua bangunan vertikal lainnya
-                car_drawn = False
-                for b in self.city['buildings']:
-                    if b['type'].lower().startswith('kavling'):
-                        continue
-                    if car_x is not None and not car_drawn and car_y < b.get('sort_y', b['y']):
-                        self.dynamic_ren.draw_car(car_x, car_y, car_angle)
-                        car_drawn = True
-                    self.building_ren.draw_building(b)
-                
-                if car_x is not None and not car_drawn:
-                    self.dynamic_ren.draw_car(car_x, car_y, car_angle)
-                
-                if self.start_node: self.else_ren.draw_pin(self.start_node, (34, 197, 94), 'S')
-                if self.end_node: self.else_ren.draw_pin(self.end_node, (239, 68, 68), 'E')
-                if self.hovered_building: draw_tooltip(self.screen, self.hovered_building['name'], mx, my)
-
-            self.ribbon.draw(self.screen, theme=self.current_theme); self.zoom_c.draw(self.screen, self.cam.zoom, theme=self.current_theme)
-            if self.mode == 'start': draw_badge(self.screen, '📍 Mode SET START — klik titik pada peta', W, self.ribbon_h)
-            elif self.mode == 'end': draw_badge(self.screen, '🏁 Mode SET END — klik titik pada peta', W, self.ribbon_h)
-
-            pygame.display.flip()
-        pygame.quit()
-
-    def _handle_action(self, action):
-        if action == 'gen': self._do_generate()
+    def _handle_action(self,action):
+        if action in ('start','end'):
+            self.mode = action
+            self.is_playing = False
+            self.auto_cam = 'free'
+        elif action == 'play':
+            self._toggle_play()
+        elif action == 'reset':
+            self._reset_path()
         elif action == 'acak':
-            if self.city:
-                valid_nodes = [n for n in self.city['nodes'] if not getattr(n, 'is_roundabout', False)]
-                if len(valid_nodes) > 1:
-                    self._reset_path()
-                    a, b = random.sample(valid_nodes, 2)
-                    self.start_node = a
-                    self.end_node = b
-                    self.auto_cam = 'free'
-        elif action == 'start': self.mode = 'start' if self.mode != 'start' else None
-        elif action == 'end': self.mode = 'end' if self.mode != 'end' else None
-        elif action == 'edit': pass
-        elif action == 'play': self._toggle_play()
-        elif action == 'reset': self._reset_path()
-        elif action == 'prev': self._step_anim(-1)
-        elif action == 'next': self._step_anim(1)
+            self._reset_path()
+            nodes = [n for n in self.city['nodes'] if not n.is_roundabout]
+            self.start_node,self.end_node = random.sample(nodes,2)
+            self.center_camera_on_island()
+        elif action in ('in','out'):
+            self._zoom(1.36 if action=='in' else 1/1.36)
+        elif action == 'center':
+            self.center_camera_on_island()
+        elif action in LANDMARKS or action in ('port','station','whale','island'):
+            self._place(action)
+        elif action in ('gen','regen'):
+            self._do_generate()
         elif action == 'graph':
             self.static_ren.show_graph = not self.static_ren.show_graph
-            self.ribbon.btns['graph'].active = self.static_ren.show_graph
+        elif action == 'map':
+            self.ribbon.map_visible = not self.ribbon.map_visible
+        elif action == 'hide':
+            self.ribbon.visible = not self.ribbon.visible
+            self.ribbon.popup = None
+        elif action == 'living':
+            self.living_world.enabled = not self.living_world.enabled
+        elif action == 'theme':
+            self.ribbon.visible = True
+            self.ribbon.popup = 'theme'
+        elif action.startswith('theme:'):
+            self.ribbon.appearance = action.split(':')[1]
+        elif action.startswith('atmo:'):
+            self.daylight.select(action.split(':')[1])
+        elif action.startswith('weather:'):
+            self.weather.select(action.split(':')[1])
+        elif action in ('prev','next'):
+            self._step_anim(1 if action=='next' else -1)
+        elif action == 'seek':
+            self.ribbon.slider.dragging = True
+            self._seek(self.ribbon.slider.seek(self.mouse_pos[0]))
+        elif action == 'home':
+            self.title_screen.open()
+            self.auto_cam = 'free'
+            self.is_playing = False
+            self.mode = None
+            self._title_view()
+        elif action == 'quit':
+            self.running = False
 
-    def _toggle_fullscreen(self):
-        pygame.display.toggle_fullscreen()
-        W, H = self.screen.get_size()
-        self.cam.sw = W
-        self.cam.sh = H - self.ribbon_h
-        self.static_ren.W = W
-        self.static_ren.H = H - self.ribbon_h
-        self.dynamic_ren.W = W
-        self.dynamic_ren.H = H - self.ribbon_h
-        self.building_ren.W = W
-        self.building_ren.H = H - self.ribbon_h
-        self.ribbon.W = W
-        self.zoom_c = ZoomControls(W, H)
+    def _on_map(self,pos):
+        self.auto_cam = 'free'
+        self.cam.focus(*self.minimap.world(pos),self.cam.zoom,instant=True)
+
+    def _keydown(self,key):
+        ts = self.title_screen
+        if key == pygame.K_F11:
+            pygame.display.toggle_fullscreen()
+            self._sync_viewport(*self.screen.get_size())
+        elif ts.active:
+            if key == pygame.K_ESCAPE:
+                if ts.show_guide or ts.more:
+                    ts.show_guide = ts.more = False
+                else:
+                    ts.more = True
+            elif key in (pygame.K_RETURN,pygame.K_SPACE):
+                if ts.show_guide:
+                    ts.show_guide = False
+                else:
+                    ts.start_exit()
+        elif key == pygame.K_ESCAPE:
+            if self.ribbon.popup or self.mode:
+                self.ribbon.popup = self.mode = None
+            else:
+                self._handle_action('home')
+        elif key in SHORTCUTS:
+            self.ribbon.popup = None
+            self._handle_action(SHORTCUTS[key])
+
+    def _mouse_down(self,event):
+        if self.title_screen.active:
+            if event.button == 1:
+                act = self.title_screen.handle_click(*event.pos)
+                if act in ('regen','quit'):
+                    self._handle_action(act)
+            return
+        if event.button == 3:
+            self.mode = self.ribbon.popup = None
+            return
+        if event.button == 1:
+            act = self.ribbon.click(event.pos)
+            if self.ribbon.visible:
+                if self.cam.sw >= 660 and not act:
+                    act = self.zoom_controls.click(event.pos)
+                if not act and self.ribbon.map_visible and self.minimap.rect.collidepoint(event.pos):
+                    self.minimap_drag = True
+                    self._on_map(event.pos)
+                    return
+            if act:
+                self._handle_action(act)
+                return
+        if event.button in (1,2):
+            self.drag_origin = event.pos
+            self.dragging = False
+
+    def handle_event(self,event):
+        if hasattr(event,'pos'):
+            self.mouse_pos = event.pos
+            self.hover_time = 0.0
+        if event.type == pygame.QUIT:
+            self.running = False
+        elif event.type == pygame.KEYDOWN:
+            self._keydown(event.key)
+        elif event.type == pygame.MOUSEWHEEL and not self.title_screen.active:
+            self._zoom(1.22**event.y,self.mouse_pos)
+        elif event.type == pygame.MOUSEBUTTONDOWN:
+            self._mouse_down(event)
+        elif event.type == pygame.MOUSEMOTION:
+            if self.ribbon.slider.dragging:
+                self._seek(self.ribbon.slider.seek(event.pos[0]))
+            elif self.minimap_drag:
+                self._on_map(event.pos)
+            elif self.drag_origin is not None:
+                dx,dy = event.pos[0]-self.drag_origin[0],event.pos[1]-self.drag_origin[1]
+                if self.dragging or abs(dx)+abs(dy)>=4:
+                    self.dragging = True
+                    self.auto_cam = 'free'
+                    self.cam.pan(dx,dy)
+                    self.drag_origin = event.pos
+        elif event.type == pygame.MOUSEBUTTONUP and event.button in (1,2):
+            if self.drag_origin is not None and not self.dragging and self.mode and event.button==1:
+                self._select_point(event.pos)
+            self.drag_origin = None
+            self.ribbon.slider.dragging = self.minimap_drag = self.dragging = False
+
+    def _draw_scene(self,moving):
+        self.static_ren.draw_map(self.city,moving=moving,season=self.weather.ground)
+        self.living_world.coast.draw_ocean(self.screen,self.cam,self.daylight.atmo)
+        if not self.title_screen.active and self.search_edges_anim:
+            self.dynamic_ren.draw_anim_layer_ground(self.search_edges_anim,self.final_path_anim,self.anim_progress)
+        self.living_world.draw(self.screen,self.cam,self.building_ren,self.daylight,self.weather)
+
+    def _draw_zoom(self):
+        # A wheel gesture only needs the widest view. Reproject that one frame
+        # while the camera eases instead of decoding every intermediate mip.
+        # The controls and weather stay live; release it at native resolution.
+        cam = self.cam
+        x,y,z = cam.cam_x,cam.cam_y,cam.zoom
+        w,h = self.screen.get_size()
+        def crop(cx,cy,k):
+            return pygame.Rect(round(w*.5+(x-cx-w/(2*z))*k),round(h*.5+(y-cy-h/(2*z))*k),
+                               round(w*k/z),round(h*k/z))
+        if self._zoom_plate is not None:
+            pic,cx,cy,k = self._zoom_plate
+            rect = crop(cx,cy,k)
+            if (z<1.55*k or k==cam.target[2]) and pic.get_rect().contains(rect):
+                pygame.transform.smoothscale(pic.subsurface(rect),(w,h),self.screen)
+                return
+        target = cam.target
+        cx,cy,k = target if target[2]<z else (x,y,z)
+        self._zoom_plate = None
+        cam.cam_x,cam.cam_y,cam.zoom = cx,cy,k
+        self._draw_scene(True)
+        pic = self.screen.copy()
+        self._zoom_plate = pic,cx,cy,k
+        cam.cam_x,cam.cam_y,cam.zoom = x,y,z
+        if k<z:
+            rect = crop(cx,cy,k).clip(pic.get_rect())
+            pygame.transform.smoothscale(pic.subsurface(rect),(w,h),self.screen)
+
+    def render_frame(self,dt_ms=16.0):
+        W,H = self.screen.get_size()
+        if W < 420 or H < 340:
+            W,H = max(420,W),max(340,H)
+            self.screen = pygame.display.set_mode((W,H),pygame.RESIZABLE)
+        if (W,H) != (self.cam.sw,self.cam.sh):
+            self._sync_viewport(W,H)
+        title = self.title_screen
+        if title.active:
+            result = title.update(dt_ms,*self.mouse_pos)
+            if result:
+                self.center_camera_on_island()
+                if result == 'demo':
+                    self._handle_action('acak')
+                    self._toggle_play()
+        self._update_world(dt_ms*.001)
+        moving = self.cam.target is not None or self.dragging
+        if self.cam.target and self.cam.target[2]!=self.cam.zoom:
+            self._draw_zoom()
+        else:
+            self._zoom_plate = None
+            self._draw_scene(moving)
+        self.weather.draw(self.screen,self.daylight.intensity)
+        rb = self.ribbon
+        palette = rb.palette(self.daylight)
+        if title.active:
+            title.draw(self.screen,palette)
+            return
+        self.hover_time = 0.0 if moving else self.hover_time+dt_ms
+        if self.static_ren.show_graph:
+            self.static_ren.draw_graph(self.city['nodes'],self.city['edges'],self.city['edge_curves'])
+        for n,col,text in ((self.start_node,GREEN,'A'),(self.end_node,RED,'B')):
+            if n is not None:
+                self.else_ren.draw_pin(n,col,text)
+        if rb.visible:
+            if rb.map_visible:
+                self.minimap.draw(self.screen,self.city,self.cam,self.final_path_anim,self.anim_progress,palette)
+            if W >= 660:
+                self.zoom_controls.draw(self.screen,palette)
+            if self.mode:
+                msg = 'Pilih jalan asal' if self.mode=='start' else 'Pilih jalan tujuan'
+                draw_badge(self.screen,msg,W,rb.dock.y-(68 if rb.slider.max_val else 29))
+            elif (self.hover_time>380 and not self.is_playing and not rb.hit(self.mouse_pos)
+                  and not (rb.map_visible and self.minimap.rect.collidepoint(self.mouse_pos))
+                  and not (W>=660 and self.zoom_controls.rect.collidepoint(self.mouse_pos))):
+                hover = self.building_ren.pick(self.mouse_pos)
+                if hover:
+                    draw_tooltip(self.screen,hover,*self.mouse_pos,palette,self.weather)
+        rb.draw(self.screen,self,palette)
+
+    def run(self):
+        clock = pygame.time.Clock()
+        minimized = False
+        while self.running:
+            dt = clock.tick(30 if self.title_screen.active else FPS)
+            events = [pygame.event.wait()] if minimized else pygame.event.get()
+            for event in events:
+                if event.type == pygame.WINDOWMINIMIZED:
+                    minimized = True
+                elif event.type in (pygame.WINDOWRESTORED,pygame.WINDOWSHOWN):
+                    minimized = False
+                self.handle_event(event)
+            if not minimized and self.running:
+                self.render_frame(min(dt,100))
+                pygame.display.flip()
+        self.building_ren.atlas.file.close()
+        pygame.quit()

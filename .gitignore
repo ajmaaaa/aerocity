@@ -1,5 +1,7 @@
-./src/algotithm/__pycache__
-./src/core/__pycache__
-./src/mapgen/__pycache__
-./src/ui/__pycache__
-./src/renderer/__pycache__
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+assets/city.tmp
+

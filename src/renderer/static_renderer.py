@@ -1,454 +1,228 @@
-import pygame
+"""A daylight ground plate. Supersample only when the camera leaves the cached area."""
 import math
-from config import C, RIBBON_H, RW, LP
-from src.core.geometry import _clip_polyline, get_roundabout_clip_distance
+import random
+import pygame
+from src.core.graph import direction, offset
+from src.core.lanes import Track, oriented, parallel, RING, STOP
+
+SAND = (241, 220, 169)
+LAWN = (151, 191, 107)
+PAVING = (226, 215, 192)
+ASPHALT = (102, 109, 115)
+PAINT = (249, 240, 213)
+
+
+def _ellipse(surface, color, center, radius, width=0):
+    rect = pygame.Rect(0, 0, round(radius*2), round(radius))
+    rect.center = center
+    pygame.draw.ellipse(surface, color, rect, width)
+
 
 class StaticRenderer:
     def __init__(self, screen, cam):
-        self.screen = screen
-        self.cam = cam
-        self.W = screen.get_width()
-        self.H = screen.get_height() - RIBBON_H
+        self.screen, self.cam = screen, cam
         self.show_graph = False
+        self.plate = None
+        self.zoom = 0.0
+        self._city = None
+        self._sky = None
+        self._size = screen.get_size()
+        self._preview = False
+        self._season = None
 
-    def _ws(self, wx, wy): 
-        return self.cam.world_to_screen(wx, wy)
+    def _prepare(self, city):
+        self._city = city
+        self.segments = []
+        for edge in city['edges']:
+            track = Track(oriented(edge, edge[0], city['edge_curves']))
+            a, b = edge
+            lo = (RING+55 if a.is_roundabout else STOP if len(a.edges) >= 3 else 37)
+            hi = track.length-(RING+55 if b.is_roundabout else STOP if len(b.edges) >= 3 else 37)
+            marks = []
+            if not edge.one_way and hi-lo > 15:
+                n = max(1, round((hi-lo)/75))
+                for i in range(n):
+                    s = lo+(hi-lo)*i/n
+                    marks.append((track.sample(s)[0], track.sample(s+(hi-lo)*.49/n)[0]))
+            borders = []
+            for extra in (38,34,5,0):
+                radius = edge.half_width+extra
+                borders.append(parallel(track.points,radius)+parallel(track.points,-radius)[::-1])
+            self.segments.append((edge,track,marks,borders))
+        self.plate = None
 
-    def draw_bg(self): 
-        ribbon_h = self.screen.get_height() - self.H
-        pygame.draw.rect(self.screen, C['bg'], (0, ribbon_h, self.W, self.H))
+    def draw_map(self, city, moving=False, season='spring'):
+        if city is not self._city:
+            self._prepare(city)
+        if self._season != season:
+            self._season = season
+            self.plate = None
+        cam = self.cam
+        w, h = self.screen.get_size()
+        if self._size != (w,h):
+            self._size = w,h
+            self.plate = None
+        if self.plate is not None:
+            ratio = self.zoom/cam.zoom
+            rect = pygame.Rect(0, 0, max(1,round(w*ratio)), max(1,round(h*ratio)))
+            rect.center = (round((cam.cam_x-self.center[0])*self.zoom+self.plate.get_width()/2),
+                           round((cam.cam_y-self.center[1])*self.zoom+self.plate.get_height()/2))
+            if self.plate.get_rect().contains(rect):
+                if rect.size == (w,h) and (moving or not self._preview):
+                    self.screen.blit(self.plate, (0,0), rect)
+                    return
+                if moving and ratio > .52:
+                    pygame.transform.smoothscale(self.plate.subsurface(rect), (w,h), self.screen)
+                    return
+        self._preview = moving
+        self._bake(city)
 
-    def _screen_curve(self, edge, edge_curves):
-        pts = edge_curves.get(id(edge)) if edge_curves else None
-        if not pts:
-            pts = [(edge[0].x, edge[0].y), (edge[1].x, edge[1].y)]
-        return [self._ws(x, y) for x, y in pts]
+    def _bake(self, city):
+        cam = self.cam
+        w,h = self._size
+        # Leave room for panning. On a zoom gesture use the existing plate until
+        # its resolution is no longer sufficient, and refine when motion stops.
+        mx,my = (min(118,w//7),min(84,h//7)) if cam.zoom>.22 or self._preview else (12,12)
+        size = w+2*mx, h+2*my
+        self.center = cam.cam_x,cam.cam_y
+        self.zoom = cam.zoom
+        self.plate = None
+        factor = 1 if self._preview else 2
+        winter = self._season=='winter'
+        lawn = {'summer':(202,175,100),'winter':(208,226,228),'rain':(116,166,103)}.get(self._season,LAWN)
+        asphalt = {'rain':(73,91,100),'winter':(114,126,133)}.get(self._season,ASPHALT)
+        paving = (227,235,233) if winter else PAVING
+        z = cam.zoom*factor
+        tw,th = size[0]*factor,size[1]*factor
+        canvas = pygame.Surface((tw,th))
+        ox,oy = tw/2-cam.cam_x*z, th/2-cam.cam_y*z
+        def xy(p):
+            return ox+p[0]*z, oy+p[1]*z
+        def poly(col,pts):
+            pygame.draw.polygon(canvas,col,[xy(p) for p in pts])
+        def line(col, a, b, width):
+            pygame.draw.line(canvas,col,xy(a),xy(b),max(1,round(z*width)))
 
-    def _draw_polyline_round(self, surface, pts, color, width, cap_start=True, cap_end=True):
-        if len(pts) < 2: return
-        w = max(1, int(width))
-        r = max(1, w // 2)
-        step = max(1.0, r * 0.15)
-        
-        if cap_start:
-            pygame.draw.circle(surface, color, (int(pts[0][0]), int(pts[0][1])), r)
-        walked = 0.0
-        for i in range(1, len(pts)):
-            p0 = pts[i-1]
-            p1 = pts[i]
-            dx = p1[0] - p0[0]
-            dy = p1[1] - p0[1]
-            dist = math.hypot(dx, dy)
-            if dist == 0: continue
-            used = 0.0
-            while used < dist:
-                take = min(step - walked, dist - used)
-                walked += take
-                used += take
-                if walked >= step:
-                    t = used / dist
-                    cx = p0[0] + dx * t
-                    cy = p0[1] + dy * t
-                    pygame.draw.circle(surface, color, (int(cx), int(cy)), r)
-                    walked = 0.0
-        if cap_end:
-            pygame.draw.circle(surface, color, (int(pts[-1][0]), int(pts[-1][1])), r)
-
-    def _draw_dashed_polyline(self, pts, color, width, clip_start, clip_end, dash_len=None):
-        if len(pts) < 2:
-            return
-
-        if dash_len is None:
-            dash_len = max(4.0, RW * 0.4 * self.cam.zoom)
-        remain = dash_len
-        drawing = True
-
-        total_len = 0.0
-        for i in range(1, len(pts)):
-            total_len += math.hypot(pts[i][0] - pts[i-1][0], pts[i][1] - pts[i-1][1])
-            
-        walked_total = 0.0
-
-        w = max(1, int(width))
-        r_dash = max(1, w // 2)
-        step = max(1.0, r_dash * 0.2)
-        walked_circle = 0.0
-
-        for i in range(1, len(pts)):
-            p0 = pts[i - 1]
-            p1 = pts[i]
-            dx_seg = p1[0] - p0[0]
-            dy_seg = p1[1] - p0[1]
-            seg_len = math.hypot(dx_seg, dy_seg)
-            if seg_len < 1:
-                continue
-            
-            used = 0.0
-            while used < seg_len:
-                take = min(remain, seg_len - used)
-                mid_dist = walked_total + used + take / 2.0
-                
-                if drawing and clip_start < mid_dist < (total_len - clip_end):
-                    c_used = 0.0
-                    while c_used < take:
-                        c_take = min(step - walked_circle, take - c_used)
-                        walked_circle += c_take
-                        c_used += c_take
-                        if walked_circle >= step:
-                            t = (used + c_used) / max(0.0001, seg_len)
-                            cx = p0[0] + dx_seg * t
-                            cy = p0[1] + dy_seg * t
-                            pygame.draw.circle(self.screen, color, (int(cx), int(cy)), r_dash)
-                            walked_circle = 0.0
-                            
-                used += take
-                remain -= take
-                if remain <= 0:
-                    remain = dash_len
-                    drawing = not drawing
-                    if drawing and clip_start < (walked_total + used) < (total_len - clip_end):
-                        t = used / max(0.0001, seg_len)
-                        pygame.draw.circle(self.screen, color, (int(p0[0] + dx_seg * t), int(p0[1] + dy_seg * t)), r_dash)
-                        walked_circle = 0.0
-                        
-            walked_total += seg_len
-
-    def _clip_pts_by_ellipse(self, pts, rb0_node, rb1_node, rx_val=None):
-        if not pts:
-            return pts
-        sc = self.cam.zoom
-        rx = rx_val if rx_val is not None else RW * 2.25 * sc
-        ry = rx * 0.5
-
-        def get_ellipse_intersection(p_in, p_out, cx, cy):
-            x0, y0 = p_in
-            x1, y1 = p_out
-            u0 = (x0 - cx) / rx
-            v0 = (y0 - cy) / ry
-            du = (x1 - x0) / rx
-            dv = (y1 - y0) / ry
-            a = du*du + dv*dv
-            if a < 1e-9:
-                return p_out
-            b = 2.0 * (u0*du + v0*dv)
-            c = u0*u0 + v0*v0 - 1.0
-            discriminant = b*b - 4*a*c
-            if discriminant < 0:
-                return p_out
-            t = (-b + math.sqrt(discriminant)) / (2.0 * a)
-            t = max(0.0, min(1.0, t))
-            return (x0 + t * (x1 - x0), y0 + t * (y1 - y0))
-
-        result = pts[:]
-
-        # Clip start of polyline if rb0_node is a roundabout
-        if rb0_node:
-            cx, cy = self._ws(rb0_node.x, rb0_node.y)
-            # Find where we exit the ellipse
-            idx = 0
-            while idx < len(result):
-                x, y = result[idx]
-                u = (x - cx) / rx
-                v = (y - cy) / ry
-                if u*u + v*v < 1.0:
-                    idx += 1
-                else:
-                    break
-            
-            if idx >= len(result):
-                return []
-            elif idx > 0:
-                intersection = get_ellipse_intersection(result[idx-1], result[idx], cx, cy)
-                result = [intersection] + result[idx:]
-
-        # Clip end of polyline if rb1_node is a roundabout
-        if rb1_node:
-            cx, cy = self._ws(rb1_node.x, rb1_node.y)
-            # Find where we exit the ellipse walking backwards
-            idx = len(result) - 1
-            while idx >= 0:
-                x, y = result[idx]
-                u = (x - cx) / rx
-                v = (y - cy) / ry
-                if u*u + v*v < 1.0:
-                    idx -= 1
-                else:
-                    break
-            
-            if idx < 0:
-                return []
-            elif idx < len(result) - 1:
-                intersection = get_ellipse_intersection(result[idx+1], result[idx], cx, cy)
-                result = result[:idx+1] + [intersection]
-
-        return result
-
-    def draw_edges_layer(self, edges, color, width, dash=False, hidden_edges=None, edge_curves=None, rx_val=None, roundabouts=None):
-        ribbon_h = self.screen.get_height() - self.H
-        sc = self.cam.zoom
-        w = max(1, int(width)); r = max(1, w // 2); drawn_nodes = set()
-        for e in edges:
-            if hidden_edges and id(e) in hidden_edges: continue
-            pts = self._screen_curve(e, edge_curves)
-            xs = [p[0] for p in pts]; ys = [p[1] for p in pts]
-            if (max(xs) < -r*2 or min(xs) > self.W + r*2 or
-                max(ys) < ribbon_h - r*2 or min(ys) > self.H+ribbon_h + r*2): continue
-
-            # Determine if either endpoint is a roundabout OR close to one (<180px)
-            rb0_node = None
-            if getattr(e[0], 'is_roundabout', False):
-                rb0_node = e[0]
-            elif roundabouts:
-                for rb in roundabouts:
-                    if math.hypot(e[0].x - rb.x, e[0].y - rb.y) < 180.0:
-                        rb0_node = rb
-                        break
-
-            rb1_node = None
-            if getattr(e[1], 'is_roundabout', False):
-                rb1_node = e[1]
-            elif roundabouts:
-                for rb in roundabouts:
-                    if math.hypot(e[1].x - rb.x, e[1].y - rb.y) < 180.0:
-                        rb1_node = rb
-                        break
-
-            if dash:
-                # Clip garis putih menggunakan elips bundaran
-                clipped = self._clip_pts_by_ellipse(pts, rb0_node, rb1_node, rx_val=rx_val)
-                if clipped and len(clipped) >= 2:
-                    self._draw_dashed_polyline(clipped, color, w, 0, 0)
-            else:
-                # Clip solid road menggunakan elips bundaran
-                clipped = self._clip_pts_by_ellipse(pts, rb0_node, rb1_node, rx_val=rx_val)
-                if not clipped or len(clipped) < 2:
+        if self._sky is None or self._sky.get_height() != th:
+            ramp = pygame.Surface((1, 3))
+            for i, col in enumerate(((48,137,152), (65,163,174), (86,184,184))):
+                ramp.set_at((0,i),col)
+            self._sky = pygame.transform.smoothscale(ramp,(1,th))
+        pygame.transform.scale(self._sky,canvas.get_size(),canvas)
+        rng = random.Random(city['seed'])
+        for _ in range(440):
+            x,y = rng.randrange(tw), rng.randrange(th)
+            r = rng.uniform(3,15)*factor
+            col = rng.choice(((96,185,187),(63,155,166),(136,202,195)))
+            pygame.draw.aalines(canvas, col, False, [(x-r,y),(x-r*.4,y-2),(x+r*.35,y+1),(x+r,y-1)])
+        for island in city['islands']:
+            poly((90,190,184),island.reef)
+            poly((132,211,192),island.surf)
+            for i in range(0,len(island.surf)-2,3):
+                if rng.random() < .62:
+                    pygame.draw.lines(canvas,(220,242,218),False,[xy(p) for p in island.surf[i:i+3]], max(1,round(4*z)))
+            for points, drop, color in ((island.sand,19,(191,169,124)), (island.sand,13,SAND),
+                                         (island.grass,15,(145,135,106)), (island.grass,7,(178,169,120)),
+                                         (island.grass,0,lawn)):
+                pygame.draw.polygon(canvas,color,[(ox+x*z,oy+(y+drop)*z) for x,y in points])
+            for p in island.grass[::3]:
+                if rng.random() > .45:
                     continue
-                # Gambar titik endpoint HANYA untuk node yang bukan pusat bundaran
-                # Suppress cap at roundabout boundary to avoid pinching artefact
-                draw_cap_start = not rb0_node
-                draw_cap_end = not rb1_node
-                if draw_cap_start and id(e[0]) not in drawn_nodes:
-                    pygame.draw.circle(self.screen, color, (int(clipped[0][0]), int(clipped[0][1])), r)
-                    drawn_nodes.add(id(e[0]))
-                if draw_cap_end and id(e[1]) not in drawn_nodes:
-                    pygame.draw.circle(self.screen, color, (int(clipped[-1][0]), int(clipped[-1][1])), r)
-                    drawn_nodes.add(id(e[1]))
-                self._draw_polyline_round(self.screen, clipped, color, w,
-                                          cap_start=draw_cap_start,
-                                          cap_end=draw_cap_end)
+                x,y = xy(p)
+                for _ in range(3):
+                    rr = rng.uniform(6,20)*z
+                    center = (x+rng.uniform(-35,35)*z,y+z*rng.uniform(11,20))
+                    _ellipse(canvas,(137,133,112),center,rr)
+                    _ellipse(canvas,(241,248,245) if winter else (192,182,150),(center[0],center[1]-rr*.24),rr*.91)
+        # Fill all block interiors up to the sidewalk, regardless of lot size.
+        for block in city['blocks']:
+            color = {'garden': (134,183,108), 'residential': (173,201,127), 'worship': (227,211,184),
+                     'port': (199,196,175), 'terminal': (172,182,157), 'sports': (157,194,120),
+                     'mixed': (217,207,184)}.get(block.path_type, (225,214,196))
+            corners = block.get_corners()
+            if winter:
+                color = (204,220,223) if block.path_type in ('residential','garden') else (220,223,218)
+            elif self._season=='summer' and block.path_type in ('residential','garden','sports'):
+                color = (223,197,125)
+            poly(paving,corners)
+            poly(color,[(block.x+(x-block.x)*.94,block.render_y+(y-block.render_y)*.94) for x,y in corners])
+        for bed in city['gardens']:
+            poly(lawn,bed)
+            pygame.draw.lines(canvas,(214,202,174),True,[xy(p) for p in bed],max(1,round(6*z)))
+        # Every path end is a perpendicular ground-space cut. Border first,
+        # then all paving, so a seam never runs through another footpath.
+        for width,col in ((13,(187,177,158)),(10,(240,233,215) if not winter else (238,243,244))):
+            for a,b in city['paths']:
+                axis = direction(a,b)
+                poly(col,[offset(p,axis,0,t) for p,t in ((a,width),(b,width),(b,-width),(a,-width))])
+                _ellipse(canvas,col,xy(a),width*z)
+                _ellipse(canvas,col,xy(b),width*z)
 
-    def draw_map(self, city):
-        ribbon_h = self.screen.get_height() - self.H
-        sc = self.cam.zoom
-        
-        editor_bg = city.get('editor_bg_entities')
-        if editor_bg is not None:
-            def platform_depth(e):
-                name = e.__class__.__name__
-                if name == 'BasePlatform':
-                    return e.render_y - 4000
-                elif name == 'Pulau':
-                    return e.render_y - 6000
-                return e.y
-            
-            sorted_bg = sorted(editor_bg, key=platform_depth)
-            offset_x = self.cam.sw // 2
-            offset_y = self.cam.sh // 2 + ribbon_h
-            for e in sorted_bg:
-                name = e.__class__.__name__
-                if name == "BasePlatform":
-                    orig_x, orig_ry = e.x, e.render_y
-                    orig_rc, orig_rr = e.rad_c, e.rad_r
-                    e.x = (e.x - self.cam.cam_x) * sc + offset_x
-                    e.render_y = (e.render_y - self.cam.cam_y) * sc + offset_y
-                    e.rad_c = int(e.rad_c * sc)
-                    e.rad_r = int(e.rad_r * sc)
-                    e.render(self.screen)
-                    e.x, e.render_y = orig_x, orig_ry
-                    e.rad_c, e.rad_r = orig_rc, orig_rr
-                elif name == "Pulau":
-                    e.render(self.screen, offset_x, offset_y, self.cam.cam_x, self.cam.cam_y, sc)
-        else:
-            outline = city.get('island_outline')
-            if outline:
-                sand = [self._ws(x * 1.07, y * 1.07) for x, y in outline]
-                grass = [self._ws(x, y) for x, y in outline]
-                if len(sand) >= 3:
-                    pygame.draw.polygon(self.screen, C['sand'], sand)
-                    pygame.draw.polygon(self.screen, C['grass'], grass)
-            else:
-                cx, cy = self._ws(0, 0)
-                sand_r = int(2100 * sc)
-                grass_r = int(1900 * sc)
-                if sand_r > 0:
-                    pygame.draw.circle(self.screen, C['sand'], (cx, cy), sand_r)
-                    pygame.draw.circle(self.screen, C['grass'], (cx, cy), grass_r)
-
-        editor_roads = city.get('editor_roads')
-        if editor_roads is not None:
-            offset_x = self.cam.sw // 2
-            offset_y = self.cam.sh // 2 + ribbon_h
-            for e in editor_roads:
-                e.render(self.screen, offset_x, offset_y, self.cam.cam_x, self.cam.cam_y, sc)
-        else:
-            edges = city['edges']; rbs = city['roundabouts']; hidden = city.get('hidden_edges', set())
-            edge_curves = city.get('edge_curves', {})
-            
-            # Layer-specific clipping radii and matched roundabout outer/shadow dimensions
-            self.draw_edges_layer(edges, C.get('road_shadow', C['road_outer']), RW*1.95*sc, hidden_edges=hidden, edge_curves=edge_curves, rx_val=RW*1.75*sc, roundabouts=rbs)
-            self.draw_edges_layer(edges, C['road_outer'], RW*1.62*sc, hidden_edges=hidden, edge_curves=edge_curves, rx_val=RW*1.75*sc, roundabouts=rbs)
-            for rb in rbs:
-                sx, sy = self._ws(rb.x, rb.y)
-                rx_out = RW * 2.25 * sc
-                if rx_out >= 2:
-                    sh_x = rx_out + max(1.0, RW * 0.48 * sc)
-                    sh_y = sh_x * 0.5
-                    ob_x = rx_out + max(1.0, RW * 0.31 * sc)
-                    ob_y = ob_x * 0.5
-                    pygame.draw.ellipse(self.screen, C.get('road_shadow', C['road_outer']), (int(sx - sh_x), int(sy - sh_y), int(2 * sh_x), int(2 * sh_y)))
-                    pygame.draw.ellipse(self.screen, C['road_outer'], (int(sx - ob_x), int(sy - ob_y), int(2 * ob_x), int(2 * ob_y)))
-                
-            self.draw_edges_layer(edges, C['road_inner'], RW*sc, hidden_edges=hidden, edge_curves=edge_curves, rx_val=RW*2.05*sc, roundabouts=rbs)
-            for rb in rbs:
-                sx, sy = self._ws(rb.x, rb.y)
-                rx_out = RW * 2.25 * sc
-                ry_out = rx_out * 0.5
-                rx_in = RW * 1.05 * sc
-                ry_in = rx_in * 0.5
-                if rx_out >= 2:
-                    pygame.draw.ellipse(self.screen, C['road_inner'], (int(sx - rx_out), int(sy - ry_out), int(2 * rx_out), int(2 * ry_out)))
-                    pygame.draw.ellipse(self.screen, C['rb_grass'], (int(sx - rx_in), int(sy - ry_in), int(2 * rx_in), int(2 * ry_in)))
-                    pygame.draw.ellipse(self.screen, C['road_outer'], (int(sx - rx_in), int(sy - ry_in), int(2 * rx_in), int(2 * ry_in)), max(1, int(3 * sc)))
-                
-                if sc > 0.06:
-                    rc_x = (rx_out + rx_in) / 2.0
-                    rc_y = rc_x * 0.5
-                    h_val = ((rc_x - rc_y)**2) / ((rc_x + rc_y)**2) if (rc_x + rc_y) > 0 else 0
-                    circ = math.pi * (rc_x + rc_y) * (1 + 3*h_val / (10 + math.sqrt(4 - 3*h_val)))
-                    num_dashes = max(1, int(circ / (RW * 0.4 * sc * 2)))
-                    dl = circ / (num_dashes * 2)
-                    pts = []
-                    for i in range(37):
-                        a = i * math.pi * 2 / 36
-                        pts.append((sx + math.cos(a) * rc_x, sy + math.sin(a) * rc_y))
-                    self._draw_dashed_polyline(pts, C['road_line'], max(1, RW*0.075*sc), 0, 0, dl)
-                
-            if sc > 0.06: self.draw_edges_layer(edges, C['road_line'], max(1, RW*0.075*sc), dash=True, hidden_edges=hidden, edge_curves=edge_curves, rx_val=RW*2.25*sc, roundabouts=rbs)
-
-    def draw_graph(self, nodes, edges, edge_curves=None):
-        ribbon_h = self.screen.get_height() - self.H
-        sc = self.cam.zoom
-        ov = pygame.Surface((self.W, self.H + ribbon_h), pygame.SRCALPHA)
-        
-        rbs = [n for n in nodes if getattr(n, 'is_roundabout', False)]
-        
-        # Hubungkan pintu masuk/keluar bundaran (virtual junction nodes) menjadi satu ring melingkar di graf
-        # Radius ring bundaran di dunia (sama dengan yang dipakai di pathfinder)
-        RB_RING_RADIUS = 140.25
-        
-        for n in rbs:
-            junctions = []
-            for e in n.edges:
-                nb = e[1] if e[0] is n else e[0]
-                pts = edge_curves.get(id(e)) if edge_curves else None
-                if not pts:
-                    pts = [(e[0].x, e[0].y), (e[1].x, e[1].y)]
-                if e[0] is n:
-                    pts = list(reversed(pts))
-                r_end = get_roundabout_clip_distance(n, nb)
-                clipped = _clip_polyline(pts, 0.0, r_end)
-                if clipped:
-                    jx, jy = clipped[-1]
-                    # Hitung sudut "isometrik" yang benar: dy dibagi 0.5 karena ellipse isometrik
-                    ang = math.atan2((jy - n.y) / 0.5, jx - n.x)
-                    junctions.append((ang, jx, jy))
-            
-            # Sort berdasarkan sudut isometrik agar urut CCW (counter-clockwise)
-            junctions.sort(key=lambda x: x[0])
-            
-            if len(junctions) >= 2:
-                # Gambar arc ring CCW antar junction berurutan
-                for i in range(len(junctions)):
-                    ang1, jx1, jy1 = junctions[i]
-                    ang2, jx2, jy2 = junctions[(i + 1) % len(junctions)]
-                    
-                    # Pastikan bergerak CCW: ang2 selalu lebih kecil (CCW = delta negatif)
-                    if ang2 >= ang1:
-                        ang2_ccw = ang2 - math.pi * 2
+        # A single outline per road, not a sequence of overlapping discs. World
+        # widths are perpendicular on the ground, then foreshortened by projection.
+        visible = []
+        for edge, track, marks, borders in self.segments:
+            a,b = xy(track.points[0]),xy(track.points[-1])
+            r = (215 if edge.kind == 'bridge' else 180)*z
+            if max(a[0],b[0]) < -r or min(a[0],b[0]) > tw+r or max(a[1],b[1]) < -r or min(a[1],b[1]) > th+r:
+                continue
+            visible.append((edge,track,marks,borders))
+        curb = (246,250,248) if winter else (235,224,202)
+        for index,(extra,color) in enumerate(((38,(173,160,137)),(34,curb),(5,(244,235,217)),(0,asphalt))):
+            for edge, track, _, borders in visible:
+                half = edge.half_width+extra
+                poly(color,borders[index])
+                for node in edge:
+                    _ellipse(canvas,color,xy(node.point),half*z)
+            for rb in city['roundabouts']:
+                _ellipse(canvas,color,xy(rb.point),(RING+44+extra)*z)
+        for edge, track, marks,_ in visible:
+            if winter or self._season=='rain':
+                for i in range(120,int(track.length)-130,67):
+                    p,d = track.sample(i)
+                    side = -1 if (i//67)%2 else 1
+                    if winter:
+                        pt = offset(p,d,0,side*(edge.half_width+18))
+                        _ellipse(canvas,(251,252,247),xy(pt),(14+7*math.cos(i))*z)
                     else:
-                        ang2_ccw = ang2
-                        
-                    arc_pts = []
-                    steps = 18
-                    for step in range(steps + 1):
-                        t = step / steps
-                        a = ang1 + (ang2_ccw - ang1) * t
-                        # Snap ke ring bundaran (isometrik ellipse)
-                        wx = n.x + math.cos(a) * RB_RING_RADIUS
-                        wy = n.y + math.sin(a) * RB_RING_RADIUS * 0.5
-                        sx, sy = self._ws(wx, wy)
-                        arc_pts.append((sx, sy))
-                    
-                    if len(arc_pts) >= 2:
-                        pygame.draw.lines(ov, (34, 211, 238, 95), False, arc_pts, max(1, int(4 * sc)))
-                    
-        for e in edges:
-            pts = self._screen_curve(e, edge_curves or {})
-            xs = [p[0] for p in pts]; ys = [p[1] for p in pts]
-            if (max(xs) < 0 or min(xs) > self.W or max(ys) < ribbon_h or min(ys) > self.H+ribbon_h): continue
-            
-            rb0_node = e[0] if getattr(e[0], 'is_roundabout', False) else None
-            if not rb0_node:
-                for rb in rbs:
-                    if math.hypot(e[0].x - rb.x, e[0].y - rb.y) < 180.0:
-                        rb0_node = rb
-                        break
-            rb1_node = e[1] if getattr(e[1], 'is_roundabout', False) else None
-            if not rb1_node:
-                for rb in rbs:
-                    if math.hypot(e[1].x - rb.x, e[1].y - rb.y) < 180.0:
-                        rb1_node = rb
-                        break
-            
-            clipped = self._clip_pts_by_ellipse(pts, rb0_node, rb1_node, rx_val=RW * 2.25 * sc)
-            if clipped and len(clipped) >= 2:
-                pygame.draw.lines(ov, (34, 211, 238, 95), False, clipped, max(1, int(4*sc)))
-            
-        for n in nodes:
-            if getattr(n, 'is_roundabout', False):
-                # Gambar node junction di tepi bundaran (posisi snap ke ring ellipse)
-                for e in n.edges:
-                    nb = e[1] if e[0] is n else e[0]
-                    pts = edge_curves.get(id(e)) if edge_curves else None
-                    if not pts:
-                        pts = [(e[0].x, e[0].y), (e[1].x, e[1].y)]
-                    if e[0] is n:
-                        pts = list(reversed(pts))
-                    r_end = get_roundabout_clip_distance(n, nb)
-                    clipped = _clip_polyline(pts, 0.0, r_end)
-                    if clipped:
-                        jx, jy = clipped[-1]
-                        # Snap node junction ke ring bundaran
-                        ang = math.atan2((jy - n.y) / 0.5, jx - n.x)
-                        snap_x = n.x + math.cos(ang) * RB_RING_RADIUS
-                        snap_y = n.y + math.sin(ang) * RB_RING_RADIUS * 0.5
-                        sx, sy = self._ws(snap_x, snap_y)
-                        if sx < 0 or sx > self.W or sy < ribbon_h or sy > self.H+ribbon_h: continue
-                        pygame.draw.circle(ov, (239, 68, 68, 135), (sx, sy), max(3, int(12*sc)))
-                        pygame.draw.circle(ov, C['white'] + (150,), (sx, sy), max(3, int(12*sc)), max(1, int(3*sc)))
-                continue
-            is_too_close_to_roundabout = False
-            for e in n.edges:
-                nb = e[1] if e[0] is n else e[0]
-                if getattr(nb, 'is_roundabout', False):
-                    if math.hypot(n.x - nb.x, n.y - nb.y) < 180.0:
-                        is_too_close_to_roundabout = True
-                        break
-            if is_too_close_to_roundabout:
-                continue
-            sx, sy = self._ws(n.x, n.y)
-            if sx < 0 or sx > self.W or sy < ribbon_h or sy > self.H+ribbon_h: continue
-            pygame.draw.circle(ov, (239, 68, 68, 135), (sx, sy), max(3, int(12*sc)))
-            pygame.draw.circle(ov, C['white'] + (150,), (sx, sy), max(3, int(12*sc)), max(1, int(3*sc)))
-        self.screen.blit(ov, (0, 0))
+                        pt = offset(p,d,0,side*(edge.half_width-12))
+                        _ellipse(canvas,(98,119,124),xy(pt),z*(9+6*math.sin(i)))
+            if edge.one_way:
+                p,axis = track.sample(track.length*.5)
+                poly(PAINT,[offset(p,axis,f,l) for f,l in ((-31,4),(1,4),(1,14),(31,0),(1,-14),(1,-4),(-31,-4))])
+            else:
+                for a,b in marks:
+                    line((244,214,137),a,b,3.3)
+            for i, n in enumerate(edge):
+                if n.is_roundabout or len(n.edges)<3:
+                    continue
+                axis = track.axes[0] if i == 0 else (-track.axes[-1][0],-track.axes[-1][1])
+                if z>=.29:
+                    stripes = int((edge.half_width-6)/11)
+                    for j in range(-stripes,stripes+1):
+                        poly(PAINT,[offset(n.point,axis,f,j*11+r) for f,r in
+                                    ((72,-2.7),(89,-2.7),(89,2.7),(72,2.7))])
+                if (i or not edge.one_way) and n.signal is not None:
+                    left,right = 2-edge.half_width,edge.half_width-2 if edge.one_way else -2
+                    poly(PAINT,[offset(n.point,axis,f,r) for f,r in
+                                ((93,left),(97,left),(97,right),(93,right))])
+        for rb in city['roundabouts']:
+            center = xy(rb.point)
+            for radius,col,drop in ((98,PAINT,0),(91,(94,155,83),0),(70,(114,179,93),-4),
+                                    (51,(236,225,200),-4),(42,(101,195,186),-5),(16,PAINT,-6)):
+                _ellipse(canvas,col,(center[0],center[1]+drop*z),radius*z)
+            for i in range(15):
+                t = i*math.tau/15
+                _ellipse(canvas,(238,159,97),(center[0]+75*z*math.cos(t),center[1]+37*z*math.sin(t)),7*z)
+        self.plate = pygame.transform.smoothscale(canvas,size) if factor>1 else canvas
+        self.screen.blit(self.plate, (0,0), (mx,my,w,h))
 
+    def draw_graph(self, nodes, edges, edge_curves):
+        ws = self.cam.world_to_screen
+        for edge in edges:
+            points = [ws(*p) for p in oriented(edge,edge[0],edge_curves)]
+            pygame.draw.aalines(self.screen,(255,215,115),False,points)
+        for n in nodes:
+            p = ws(n.x,n.y)
+            pygame.draw.circle(self.screen,(44,70,62),p,4)
+            pygame.draw.circle(self.screen,(255,236,174),p,2)

@@ -1,26 +1,19 @@
 import pygame
-from config import C, RW
-from src.ui.hud import get_font
-# update
+from src.ui.hud import label
+from src.ui.marks import PAPER
+
+
 class ElseRenderer:
     def __init__(self, screen, cam):
         self.screen = screen
         self.cam = cam
-        
-    def _ws(self, wx, wy):
-        return self.cam.world_to_screen(wx, wy)
 
-    def draw_pin(self, n, color, lbl):
-        sx, sy = self._ws(n.x, n.y)
-        sc = self.cam.zoom
-        r  = max(8, int(RW*1.12*sc)); pr = max(4, int(r*0.7))
-        ov = pygame.Surface((r*4, r*2), pygame.SRCALPHA)
-        pygame.draw.ellipse(ov,(0,0,0,46),(r//2,r//2,r,r//3)); self.screen.blit(ov,(sx-r,sy-r//4))
-        pygame.draw.circle(self.screen, color, (sx, sy-int(r*0.6)), pr)
-        pygame.draw.circle(self.screen, C['white'], (sx, sy-int(r*0.6)), pr, max(2,int(4*sc)))
-        pts = [(sx-int(pr*0.27), sy-int(r*0.6)), (sx+int(pr*0.27), sy-int(r*0.6)), (sx, sy+int(r*0.3))]
-        pygame.draw.polygon(self.screen, color, pts)
-        if sc > 0.12:
-            fnt = get_font(max(8,int(pr*0.65)), bold=True)
-            t   = fnt.render(lbl, True, C['white'])
-            self.screen.blit(t, (sx-t.get_width()//2, sy-int(r*0.6)-t.get_height()//2))
+    def draw_pin(self, node, color, text):
+        x,y = self.cam.world_to_screen(node.x,node.y)
+        x,y = round(x),round(y)
+        r = max(11,min(17,round(self.cam.zoom*24)))
+        pygame.draw.ellipse(self.screen,(79,74,63),(x-6,y-2,12,5))
+        pygame.draw.line(self.screen,PAPER,(x,y-21),(x,y),3)
+        pygame.draw.circle(self.screen,PAPER,(x,y-24),r+2)
+        pygame.draw.circle(self.screen,color,(x,y-24),r)
+        label(self.screen,text,(x,y-24),14,PAPER,True,'center')

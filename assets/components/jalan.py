@@ -14,6 +14,8 @@ def grid_to_screen(c, r, origin_x=2400, origin_y=600):
     return origin_x + (c - r) * 200, origin_y + (c + r) * 100
 
 class RoadSegment:
+    is_bridge = False
+
     def __init__(self, x1, y1, x2, y2, bend_amount=0.0, nodes=None, bends=None):
         if nodes is not None:
             self.nodes = [list(n) for n in nodes]
